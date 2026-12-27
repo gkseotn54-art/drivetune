@@ -1,0 +1,13 @@
+{
+  "appId": "com.drivetune.player",
+  "appName": "DriveTune",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "hostname": "localhost"
+  },
+  "android": {
+    "backgroundColor": "#0b0d12",
+    "allowMixedContent": true
+  }
+}

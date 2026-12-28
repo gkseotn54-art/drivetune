@@ -1316,54 +1316,166 @@
         return stripExt(str).toLowerCase().replace(/\s+/g, ' ').trim();
       }
 
-      function cleanSearchText(raw) {
+      function hasHangul(str) {
+        return /[가-힣]/.test(str || '');
+      }
+
+      function normCompare(str) {
+        return (str || '')
+          .toLowerCase()
+          .replace(/[\s\-_.'"`“”‘’()[\]|/,:;!?]+/g, '')
+          .trim();
+      }
+
+      function cleanNoise(raw) {
         return (raw || '')
           .replace(/\|.*$/g, ' ')
+          .replace(/\[[^\]]*(lyrics?|가사|official|m\/v|mv|video|audio|live|full|ver\.?|hd|4k|sub|cc|eng|kor)[^\]]*\]/gi, ' ')
           .replace(/\[[^\]]*\]/g, ' ')
-          .replace(/\([^)]*(official|m\/v|mv|video|audio|lyrics|가사|hidden|track|live|ver\.?|remix|inst|instrumental|full)[^)]*\)/gi, ' ')
-          .replace(/\b(official\s*(m\/v|mv|music\s*video|video|audio)|m\/v|mv|lyrics|audio|live|hidden\s*track)\b/gi, ' ')
-          .replace(/가사\s*\/\s*lyrics|가사/gi, ' ')
+          .replace(/\([^)]*(official|m\/v|mv|video|audio|lyrics?|가사|hidden\s*track|live|ver\.?|inst|instrumental|full)[^)]*\)/gi, ' ')
+          .replace(/\b(official\s*(m\/v|mv|music\s*video|video|audio)|lyrics?\s*video|m\/v|mv|lyrics?|audio|live|hidden\s*track)\b/gi, ' ')
+          .replace(/가사\s*\/\s*lyrics?|가사/gi, ' ')
           .replace(/['"`“”‘’]/g, ' ')
           .replace(/\s+/g, ' ')
           .trim();
       }
 
-      function stripParens(raw) {
-        return cleanSearchText((raw || '').replace(/\([^)]*\)/g, ' '));
+      function splitKoreanAndEnglish(raw) {
+        const cleaned = cleanNoise(raw);
+        const insideParens = [];
+        for (const m of cleaned.matchAll(/\(([^)]+)\)/g)) {
+          const inner = m[1].trim();
+          if (inner) insideParens.push(inner);
+        }
+        const outside = cleaned.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+        const hangulParts = insideParens.filter(hasHangul);
+        if (hasHangul(outside)) hangulParts.unshift(outside);
+        const allParts = [...hangulParts, outside, ...insideParens]
+          .map((p) => p.replace(/\s+/g, ' ').trim())
+          .filter((p, i, arr) => p && arr.indexOf(p) === i);
+        return {
+          cleaned,
+          outside,
+          insideParens,
+          korean: hangulParts[0] || '',
+          allParts
+        };
       }
 
       function parseTrackName(fileName) {
-        const clean = stripExt(fileName).replace(/^\d+[\s._-]+/, '').trim();
-        const parts = clean.split(/\s*-\s*/);
+        const raw = stripExt(fileName).replace(/^\d+[\s._-]+/, '').trim();
+        const parts = raw.split(/\s*-\s*/);
         if (parts.length >= 2) {
-          return { artist: parts[0].trim(), title: parts.slice(1).join(' - ').trim() };
+          const artistRaw = cleanNoise(parts[0]);
+          const titleRaw = cleanNoise(parts.slice(1).join(' - '));
+          return {
+            artist: artistRaw || '',
+            title: titleRaw || raw
+          };
         }
-        return { artist: '', title: clean || fileName };
+        return { artist: '', title: cleanNoise(raw) || raw };
+      }
+
+      function buildSearchCandidates(track) {
+        const artistRaw = track.artist && track.artist !== '아티스트 미상' ? track.artist : '';
+        const aSplit = splitKoreanAndEnglish(artistRaw);
+        const tSplit = splitKoreanAndEnglish(track.title);
+        const pairs = [];
+        const addPair = (artist, title) => {
+          const a = (artist || '').trim();
+          const t = (title || '').trim();
+          if (!t || t.length < 1) return;
+          if (!pairs.some((p) => p.artist === a && p.title === t)) {
+            pairs.push({ artist: a, title: t });
+          }
+        };
+
+        // 1. Prefer Korean artist + Korean title (most accurate for Korean YouTube rips!)
+        if (aSplit.korean && tSplit.korean) addPair(aSplit.korean, tSplit.korean);
+        // 2. Korean title with outside artist
+        if (aSplit.outside && tSplit.korean) addPair(aSplit.outside, tSplit.korean);
+        // 3. Outside artist + outside title
+        if (aSplit.outside && tSplit.outside) addPair(aSplit.outside, tSplit.outside);
+        // 4. Korean artist + outside title
+        if (aSplit.korean && tSplit.outside) addPair(aSplit.korean, tSplit.outside);
+        // 5. Title-only Korean fallback (great when artist is missing/noisy)
+        if (tSplit.korean) addPair('', tSplit.korean);
+        if (tSplit.outside && tSplit.outside !== tSplit.korean) addPair('', tSplit.outside);
+        return { pairs, aSplit, tSplit };
+      }
+
+      function isGoodMetaMatch(itemArtist, itemTitle, itemDurationSec, track, aSplit, tSplit) {
+        const normItemA = normCompare(itemArtist);
+        const normItemT = normCompare(itemTitle);
+        const artistTargets = aSplit.allParts.map(normCompare).filter((x) => x.length >= 2);
+        const titleTargets = tSplit.allParts.map(normCompare).filter((x) => x.length >= 2);
+
+        const artistMatch = !artistTargets.length
+          ? false
+          : artistTargets.some((t) => normItemA.includes(t) || t.includes(normItemA));
+        const titleMatch = titleTargets.some((t) => normItemT === t || normItemT.includes(t) || t.includes(normItemT));
+
+        // Require Hangul title match if track title has Hangul inside and artist didn't match
+        if (tSplit.korean && !artistMatch) {
+          const kNorm = normCompare(tSplit.korean);
+          if (kNorm.length >= 2 && !normItemT.includes(kNorm) && !kNorm.includes(normItemT)) {
+            return { ok: false, score: -1 };
+          }
+        }
+
+        // Strict duration check when audio duration is available
+        const audioDur = isFinite(el.audio.duration) && el.audio.duration > 30 ? el.audio.duration : 0;
+        let durDiff = 0;
+        if (audioDur && isFinite(itemDurationSec) && itemDurationSec > 30) {
+          durDiff = Math.abs(audioDur - itemDurationSec);
+          if (durDiff > 18) return { ok: false, score: -1 };
+        }
+
+        if (!artistMatch && !titleMatch) return { ok: false, score: -1 };
+        if (artistTargets.length && !artistMatch && !normItemT.includes(normCompare(tSplit.korean || tSplit.outside))) {
+          return { ok: false, score: -1 };
+        }
+
+        let score = 0;
+        if (artistMatch) score += 50;
+        if (titleMatch) score += 35;
+        if (tSplit.korean && normItemT.includes(normCompare(tSplit.korean))) score += 20;
+        if (audioDur && durDiff > 0) score -= Math.min(durDiff, 20);
+        return { ok: score >= 45 || (!artistTargets.length && titleMatch), score };
       }
 
       async function fetchItunesMeta(track) {
-        const artistClean = track.artist && track.artist !== '아티스트 미상' ? cleanSearchText(track.artist) : '';
-        const titleClean = stripParens(track.title) || cleanSearchText(track.title);
-        const queries = [
-          `${artistClean} ${titleClean}`.trim(),
-          cleanSearchText(track.title),
-          titleClean
-        ].filter((q, i, arr) => q && q.length >= 2 && arr.indexOf(q) === i);
+        const { pairs, aSplit, tSplit } = buildSearchCandidates(track);
+        const queries = pairs
+          .slice(0, 4)
+          .map((p) => `${p.artist} ${p.title}`.trim())
+          .filter((q, i, arr) => q && arr.indexOf(q) === i);
 
         for (const q of queries) {
           try {
-            const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=3&country=KR`;
+            const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=8&country=KR`;
             const res = await fetch(url);
             if (!res.ok) continue;
             const data = await res.json();
-            if (data.results && data.results.length) {
-              const best = data.results[0];
-              const art = best.artworkUrl100 ? best.artworkUrl100.replace('100x100bb', '600x600bb') : '';
+            if (!data.results || !data.results.length) continue;
+
+            let bestItem = null;
+            let bestScore = -1;
+            for (const item of data.results) {
+              const durSec = item.trackTimeMillis ? item.trackTimeMillis / 1000 : 0;
+              const m = isGoodMetaMatch(item.artistName, item.trackName, durSec, track, aSplit, tSplit);
+              if (m.ok && m.score > bestScore) {
+                bestScore = m.score;
+                bestItem = item;
+              }
+            }
+            if (bestItem) {
+              const art = bestItem.artworkUrl100 ? bestItem.artworkUrl100.replace('100x100bb', '600x600bb') : '';
               return {
                 artwork: art,
-                artist: best.artistName || '',
-                title: best.trackName || '',
-                album: best.collectionName || ''
+                artist: bestItem.artistName || '',
+                title: bestItem.trackName || '',
+                album: bestItem.collectionName || ''
               };
             }
           } catch (_) {}
@@ -1866,7 +1978,41 @@
         el.lyricsStage.innerHTML = '';
 
         if (!payload || (!payload.synced && !payload.plain)) {
-          el.lyricsStage.innerHTML = '<div class="lyric-plain">등록된 가사를 찾지 못했습니다.</div>';
+          el.lyricsStage.innerHTML = `
+            <div class="lyric-plain" style="margin-bottom:14px;">정확히 일치하는 가사를 찾지 못했습니다.<br><span style="font-size:12.5px;opacity:0.7;">(잘못된 다른 곡의 가사는 자동으로 제외했습니다)</span></div>
+            <button type="button" class="btn btn-outline" id="manualLyricSearchBtn">직접 곡명·가수로 검색</button>
+          `;
+          const mBtn = document.getElementById('manualLyricSearchBtn');
+          if (mBtn) {
+            mBtn.addEventListener('click', async () => {
+              const hint = state.currentTrack
+                ? `${cleanNoise(state.currentTrack.artist)} ${cleanNoise(state.currentTrack.title)}`.trim()
+                : '';
+              const query = prompt('찾을 "가수 곡명"을 입력하세요 (예: 윤도현 사랑 Two):', hint);
+              if (!query || !query.trim()) return;
+              el.lyricsStage.innerHTML = '<div class="lyric-plain">가사를 찾는 중...</div>';
+              try {
+                const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(query.trim())}`);
+                const arr = res.ok ? await res.json() : [];
+                const found = Array.isArray(arr)
+                  ? (arr.find((x) => x.syncedLyrics) || arr.find((x) => x.plainLyrics))
+                  : null;
+                if (found && state.currentTrack) {
+                  const p = {
+                    synced: found.syncedLyrics || '',
+                    plain: found.plainLyrics || '',
+                    source: `직접 검색 · ${found.artistName} - ${found.trackName}`
+                  };
+                  state.lyricsCache.set(state.currentTrack.id, p);
+                  renderLyricsPayload(p);
+                } else {
+                  renderLyricsPayload(null);
+                }
+              } catch (_) {
+                renderLyricsPayload(null);
+              }
+            });
+          }
           return;
         }
 
@@ -1946,58 +2092,72 @@
           } catch (_) {}
         }
 
-        // 2. Smart LRCLIB API lookup (handles YouTube MV/Lyrics titles & stripped metadata)
+        // 2. Strictly verified LRCLIB API lookup (never shows unrelated songs!)
         try {
           if (!track.itunesMeta) {
             track.itunesMeta = await fetchItunesMeta(track);
           }
+          const { pairs, aSplit, tSplit } = buildSearchCandidates(track);
           const candidates = [];
-          const cleanArtist = track.artist && track.artist !== '아티스트 미상' ? cleanSearchText(track.artist) : '';
-          const cleanTitle = stripParens(track.title) || cleanSearchText(track.title);
-          const fullCleanTitle = cleanSearchText(track.title);
-
           if (track.itunesMeta && track.itunesMeta.title) {
-            candidates.push({ artist: track.itunesMeta.artist || cleanArtist, title: track.itunesMeta.title });
+            candidates.push({
+              artist: track.itunesMeta.artist || '',
+              title: track.itunesMeta.title
+            });
           }
-          if (cleanTitle) candidates.push({ artist: cleanArtist, title: cleanTitle });
-          if (fullCleanTitle && fullCleanTitle !== cleanTitle) candidates.push({ artist: cleanArtist, title: fullCleanTitle });
+          pairs.forEach((p) => {
+            if (!candidates.some((c) => c.artist === p.artist && c.title === p.title)) {
+              candidates.push(p);
+            }
+          });
+
+          const checkCandidate = (item) => {
+            if (!item || (!item.syncedLyrics && !item.plainLyrics)) return { ok: false, score: -1 };
+            const m = isGoodMetaMatch(item.artistName, item.trackName, item.duration || 0, track, aSplit, tSplit);
+            if (!m.ok) return { ok: false, score: -1 };
+            return { ok: true, score: m.score + (item.syncedLyrics ? 10 : 0) };
+          };
 
           let data = null;
-          for (const c of candidates) {
-            if (!c.title) continue;
-            const params = new URLSearchParams({ track_name: c.title });
-            if (c.artist) params.set('artist_name', c.artist);
+          let bestScore = -1;
+
+          // First try exact /api/get
+          for (const c of candidates.slice(0, 4)) {
+            if (!c.artist || !c.title) continue;
+            const params = new URLSearchParams({ artist_name: c.artist, track_name: c.title });
             try {
               const res = await fetch(`https://lrclib.net/api/get?${params.toString()}`);
-              if (res.ok) {
-                const json = await res.json();
-                if (json && (json.syncedLyrics || json.plainLyrics)) {
-                  data = json;
-                  break;
-                }
+              if (!res.ok) continue;
+              const json = await res.json();
+              const chk = checkCandidate(json);
+              if (chk.ok && chk.score > bestScore) {
+                bestScore = chk.score;
+                data = json;
               }
             } catch (_) {}
           }
 
+          // Fallback to /api/search with STRICT verification
           if (!data) {
-            const searchQueries = [];
-            candidates.forEach((c) => {
-              if (c.artist && c.title) searchQueries.push(`${c.artist} ${c.title}`);
-              if (c.title) searchQueries.push(c.title);
-            });
-            const uniqueQueries = searchQueries.filter((q, i, arr) => q && arr.indexOf(q) === i);
-            for (const q of uniqueQueries) {
+            const searchQueries = candidates
+              .slice(0, 5)
+              .map((c) => `${c.artist} ${c.title}`.trim())
+              .filter((q, i, arr) => q && arr.indexOf(q) === i);
+
+            for (const q of searchQueries) {
               try {
                 const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`);
                 if (!res.ok) continue;
                 const arr = await res.json();
-                if (Array.isArray(arr) && arr.length) {
-                  const found = arr.find((item) => item.syncedLyrics) || arr.find((item) => item.plainLyrics);
-                  if (found) {
-                    data = found;
-                    break;
+                if (!Array.isArray(arr)) continue;
+                for (const item of arr) {
+                  const chk = checkCandidate(item);
+                  if (chk.ok && chk.score > bestScore) {
+                    bestScore = chk.score;
+                    data = item;
                   }
                 }
+                if (data) break;
               } catch (_) {}
             }
           }
